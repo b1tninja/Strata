@@ -358,6 +358,7 @@ from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+from serve import embeddings as embeddings_api  # noqa: E402
 from serve import images as images_api  # noqa: E402
 
 
@@ -4458,7 +4459,8 @@ class Service:
         # on; STRATA_TOOL_MARKUP_RETRY=0 is the way back to sending it as text)
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
-        self.restore_after_load = None                    # a session file an image job saved before it unloaded
+        self.text_embeddings = False                      # POST /v1/embeddings (serve/embeddings.py): "embeddings_api"
+        self.restore_after_load = None                   # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
@@ -8107,6 +8109,8 @@ def make_handler(svc: Service):
                     self._count_tokens(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
+                elif path == "/v1/embeddings" and svc.text_embeddings and hasattr(svc.engine, "embed"):
+                    self._embeddings(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
@@ -8182,6 +8186,30 @@ def make_handler(svc: Service):
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
                     svc.request_trace.record = None
+
+        def _embeddings(self, req):
+            """POST /v1/embeddings (serve/embeddings.py): one turn per input, so a long list lets chat in between."""
+            texts, encoding = embeddings_api.parse_request(req)
+            model_err = svc.check_model(req)
+            if model_err is not None:
+                self._json(404, {"error": model_err})
+                return
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            vectors, tokens = [], 0
+            for i, text in enumerate(texts):
+                if cancel.is_set():
+                    raise ClientGone()
+                with svc.fifo:
+                    svc.last_request_at = time.time()
+                    svc.ensure_loaded()
+                    ids = svc.tok.encode(text, parse_special=False)    # a control token's spelling stays text
+                    if len(ids) > svc.engine.max_context - CTX_SLACK:
+                        raise ValueError(f"input {i} is {len(ids)} tokens; at most "
+                                         f"{svc.engine.max_context - CTX_SLACK} here")
+                    vectors.append(embeddings_api.normalise(svc.engine.embed(ids, cancel)))
+                    tokens += len(ids)
+            self._json(200, embeddings_api.response(vectors, svc.model_for(req), tokens, encoding))
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
@@ -9796,6 +9824,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config \"inkling_budget_cap\" must be true or false, not {cfg['inkling_budget_cap']!r}")
         svc.inkling_budget_cap = cfg["inkling_budget_cap"]
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    if cfg.get("embeddings_api") is True:              # POST /v1/embeddings from the loaded model; opt-in
+        svc.text_embeddings = True
+        if not hasattr(svc.engine, "embed"):
+            print("[strata] embeddings_api: this engine cannot make embeddings yet, so /v1/embeddings answers "
+                  "404", flush=True)
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)
