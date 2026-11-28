@@ -330,6 +330,40 @@ class Structured(unittest.TestCase):
                     self.assertIn("only JSON objects", reply["error"]["message"])
             load.assert_not_called()
 
+    def without_jsonschema(self, schema, script, strict=True):
+        spec = {"name": "s", "schema": schema, **({"strict": True} if strict else {})}
+        with mock.patch("serve.structured.jsonschema_modules", return_value=None):
+            return self.chat(script, response_format={"type": "json_schema", "json_schema": spec})
+
+    def test_strict_is_checked_without_jsonschema(self):
+        schema = {"type": "object", "additionalProperties": False, "required": ["kind", "n"],
+                  "properties": {"kind": {"$ref": "#/$defs/kind"},
+                                 "n": {"type": "array", "items": {"type": "integer", "maximum": 9}, "maxItems": 2}},
+                  "$defs": {"kind": {"type": "string", "enum": ["a", "b"]}}}
+        self.assertEqual(self.without_jsonschema(schema, '{"kind":"a","n":[1,2]}')[0], 200)
+        for script in ('{"kind":"c","n":[]}', '{"kind":"a"}', '{"kind":"a","n":[],"x":1}', '{"kind":"a","n":["1"]}',
+                       '{"kind":"a","n":[true]}', '{"kind":"a","n":[10]}', '{"kind":"a","n":[1,2,3]}'):
+            with self.subTest(script=script):
+                code, reply = self.without_jsonschema(schema, script)
+                self.assertEqual(code, 502, reply)
+                self.assertEqual(reply["error"]["code"], "structured_output_failed")
+
+    def test_strict_enum_and_const_do_not_take_true_for_one(self):
+        schema = {"type": "object", "properties": {"a": {"enum": [1]}, "b": {"const": False}}}
+        self.assertEqual(self.without_jsonschema(schema, '{"a":1,"b":false}')[0], 200)
+        self.assertEqual(self.without_jsonschema(schema, '{"a":true}')[0], 502)
+        self.assertEqual(self.without_jsonschema(schema, '{"b":0}')[0], 502)
+
+    def test_strict_refuses_a_keyword_it_cannot_check(self):
+        schema = {"type": "object", "properties": {"a": {"type": "string", "pattern": "^x"}}}
+        code, reply = self.without_jsonschema(schema, "{}")
+        self.assertEqual(code, 400)
+        self.assertIn("pattern", reply["error"]["message"])
+
+    def test_without_strict_and_without_jsonschema_nothing_changes(self):
+        schema = {"type": "object", "properties": {"a": {"enum": ["x"], "pattern": "^x"}}}
+        self.assertEqual(self.without_jsonschema(schema, '{"a":"other"}', strict=False)[0], 200)
+
     def test_the_server_does_not_import_jsonschema_at_start(self):
         import subprocess
         import sys

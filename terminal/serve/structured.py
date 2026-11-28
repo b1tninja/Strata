@@ -5,7 +5,8 @@ silently retried or returned as successful structured output.
 
 `jsonschema` is optional (no new hard dependency of the server): json_object needs only the standard library, and
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
-JSON object, and the server says so once.
+JSON object, and the server says so once.  A request with "strict": true is checked without the package too, for the
+common keywords (_Subset); a keyword that check does not know is refused.
 """
 import json
 import threading
@@ -26,6 +27,164 @@ class _ObjectOnly:
 class _ObjectError:
     absolute_path = ()
     message = "the answer is not a JSON object"
+
+
+# What the built-in check below reads.  It runs only for "strict": true without jsonschema; any other keyword in
+# such a schema is a 400, so a rule is never skipped in silence.
+_ANNOTATIONS = {"title", "description", "default", "examples", "$schema", "$comment"}
+_TYPES = {"object": lambda v: isinstance(v, dict), "array": lambda v: isinstance(v, list),
+          "string": lambda v: isinstance(v, str), "boolean": lambda v: isinstance(v, bool),
+          "null": lambda v: v is None,
+          "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+          "integer": lambda v: not isinstance(v, bool) and (isinstance(v, int) or
+                                                            (isinstance(v, float) and v.is_integer()))}
+_SIZES = {"minLength": (str, False), "maxLength": (str, True), "minItems": (list, False), "maxItems": (list, True)}
+_BOUNDS = {"minimum": (lambda v, n: v >= n, "at least"), "maximum": (lambda v, n: v <= n, "at most"),
+           "exclusiveMinimum": (lambda v, n: v > n, "more than"),
+           "exclusiveMaximum": (lambda v, n: v < n, "less than")}
+
+
+def _resolve(root, ref):
+    """The schema a local JSON-pointer `ref` ("#" or "#/a/b") names; KeyError when there is none."""
+    if not isinstance(ref, str) or (ref != "#" and not ref.startswith("#/")):
+        raise KeyError(ref)
+    node = root
+    for part in ref.split("/")[1:]:
+        if not isinstance(node, dict):
+            raise KeyError(ref)
+        node = node[part.replace("~1", "/").replace("~0", "~")]
+    if not isinstance(node, (dict, bool)):
+        raise KeyError(ref)
+    return node
+
+
+def _same(a, b):
+    """JSON equality: true is not 1, at any depth."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, list) or isinstance(b, list):
+        return isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and all(map(_same, a, b))
+    if isinstance(a, dict) or isinstance(b, dict):
+        return (isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys()
+                and all(_same(a[k], b[k]) for k in a))
+    return a == b
+
+
+def _check_subset(root, node, seen):
+    """ValueError when `node` holds something the built-in check cannot enforce."""
+    if isinstance(node, bool):
+        return
+    if not isinstance(node, dict):
+        raise ValueError("invalid response_format schema: a schema must be an object or a boolean")
+    if id(node) in seen:
+        return
+    seen.add(id(node))
+
+    def bad(key):
+        raise ValueError(f"invalid response_format schema: {key!r} has a value of the wrong kind")
+
+    for key, value in node.items():
+        if key in _ANNOTATIONS or key == "const":
+            continue
+        if key == "type":
+            names = value if isinstance(value, list) else [value]
+            if not names or not all(isinstance(n, str) and n in _TYPES for n in names):
+                bad(key)
+        elif key == "enum":
+            if not isinstance(value, list):
+                bad(key)
+        elif key == "required":
+            if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
+                bad(key)
+        elif key in ("properties", "$defs", "definitions"):
+            if not isinstance(value, dict):
+                bad(key)
+            for sub in value.values():
+                _check_subset(root, sub, seen)
+        elif key in ("items", "additionalProperties"):
+            _check_subset(root, value, seen)
+        elif key in ("anyOf", "oneOf", "allOf"):
+            if not isinstance(value, list) or not value:
+                bad(key)
+            for sub in value:
+                _check_subset(root, sub, seen)
+        elif key == "$ref":
+            try:
+                target = _resolve(root, value)
+            except KeyError:
+                bad(key)
+            _check_subset(root, target, seen)
+        elif key in _SIZES:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                bad(key)
+        elif key in _BOUNDS:
+            if not _TYPES["number"](value):
+                bad(key)
+        else:
+            raise ValueError(f'response_format "strict": true cannot check the schema keyword {key!r} without the '
+                             'Python package jsonschema (python -m pip install "jsonschema>=4.23,<5")')
+
+
+class _SchemaMismatch:
+    def __init__(self, path, message):
+        self.absolute_path, self.message = path, message
+
+
+class _Subset:
+    """The validator for "strict": true when jsonschema is not installed: the common keywords, checked here."""
+
+    def __init__(self, schema):
+        _check_subset(schema, schema, set())
+        self.schema = schema
+
+    def iter_errors(self, value):
+        return self._errors(self.schema, value, ())
+
+    def _errors(self, node, value, path):
+        if isinstance(node, bool):
+            if not node:
+                yield _SchemaMismatch(path, "no value is allowed here")
+            return
+        if "$ref" in node:
+            yield from self._errors(_resolve(self.schema, node["$ref"]), value, path)
+        if "type" in node:
+            names = node["type"] if isinstance(node["type"], list) else [node["type"]]
+            if not any(_TYPES[n](value) for n in names):
+                yield _SchemaMismatch(path, f"the value is not of type {' or '.join(names)}")
+                return
+        if "enum" in node and not any(_same(value, option) for option in node["enum"]):
+            yield _SchemaMismatch(path, f"{value!r} is not one of {node['enum']!r}")
+        if "const" in node and not _same(value, node["const"]):
+            yield _SchemaMismatch(path, f"{node['const']!r} was expected")
+        for sub in node.get("allOf", ()):
+            yield from self._errors(sub, value, path)
+        for key in ("anyOf", "oneOf"):
+            if key in node:
+                matches = sum(next(self._errors(sub, value, path), None) is None for sub in node[key])
+                if matches == 0 or (key == "oneOf" and matches > 1):
+                    yield _SchemaMismatch(path, f"the value matches {matches} of the {key} schemas")
+        for key, (kind, upper) in _SIZES.items():
+            if key in node and isinstance(value, kind) and \
+                    (len(value) > node[key] if upper else len(value) < node[key]):
+                yield _SchemaMismatch(path, f"the length {len(value)} breaks {key} {node[key]}")
+        for key, (holds, words) in _BOUNDS.items():
+            if key in node and _TYPES["number"](value) and not holds(value, node[key]):
+                yield _SchemaMismatch(path, f"{value!r} is not {words} {node[key]!r}")
+        if isinstance(value, dict):
+            properties = node.get("properties", {})
+            for name in node.get("required", ()):
+                if name not in value:
+                    yield _SchemaMismatch(path, f"{name!r} is a required property")
+            for name, item in value.items():
+                if name in properties:
+                    yield from self._errors(properties[name], item, path + (name,))
+                elif node.get("additionalProperties") is False:
+                    yield _SchemaMismatch(path, f"additional property {name!r} is not allowed")
+                elif "additionalProperties" in node:
+                    yield from self._errors(node["additionalProperties"], item, path + (name,))
+        if isinstance(value, list) and "items" in node:
+            for i, item in enumerate(value):
+                yield from self._errors(node["items"], item, path + (i,))
 
 
 class _Repairing:
@@ -158,7 +317,9 @@ def prepare_format(response_format, messages, with_tools=False):
                 check_refs(value)
     check_refs(schema)
     if modules is None:
-        validator = _ObjectOnly()
+        # "strict": true asks for the schema to hold: check it here rather than only "one JSON object"
+        strict = kind == "json_schema" and response_format["json_schema"].get("strict") is True
+        validator = _Subset(schema) if strict else _ObjectOnly()
     else:
         validators, SchemaError, Registry, NoSuchResource = modules
 
